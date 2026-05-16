@@ -1,0 +1,72 @@
+default: default
+
+presets:
+  default:
+    reaction_delay_ms: [150, 300]
+    move_speed_range: [800, 2000]
+    jitter_amplitude: 1.5
+    jitter_frequency: 0.3
+    overshoot_chance: 0.25
+    overshoot_range: [3, 12]
+    correction_delay_ms: [50, 150]
+    micro_pause_chance: 0.1
+    micro_pause_ms: [20, 80]
+
+  first_lock:
+    reaction_delay_ms: [150, 300]
+    move_speed_range: [800, 2000]
+    jitter_amplitude: 1.0
+    jitter_frequency: 0.3
+    overshoot_chance: 0.15
+    overshoot_range: [3, 8]
+    correction_delay_ms: [40, 120]
+    micro_pause_chance: 0.08
+    micro_pause_ms: [15, 60]
+
+  tracking:
+    reaction_delay_ms: [30, 80]
+    move_speed_range: [1200, 3000]
+    jitter_amplitude: 0.5
+    jitter_frequency: 0.2
+    overshoot_chance: 0.05
+    overshoot_range: [1, 4]
+    correction_delay_ms: [20, 60]
+    micro_pause_chance: 0.03
+    micro_pause_ms: [10, 30]
+
+  flick_shot:
+    reaction_delay_ms: [100, 200]
+    move_speed_range: [1500, 3500]
+    jitter_amplitude: 1.5
+    jitter_frequency: 0.4
+    overshoot_chance: 0.3
+    overshoot_range: [5, 15]
+    correction_delay_ms: [30, 80]
+    micro_pause_chance: 0.05
+    micro_pause_ms: [10, 40]
+
+game:
+  sensitivity: 1.0
+  screen_width: 1920
+  screen_height: 1080
+  fov_x: 90
+  fov_y: 51
+  dpi: 800
+  in_game_sens: 1.0
+
+serial:
+  port: auto
+  baud_rate: 115200
+  step_interval_ms: 8
+
+detection:
+  model_path: yolov8n.pt
+  confidence: 0.5
+  iou_threshold: 0.45
+  target_classes: [0]
+  skip_frames: 0
+
+logging:
+  enabled: true
+  save_trajectory: false
+  trajectory_dir: ./logs/trajectories
