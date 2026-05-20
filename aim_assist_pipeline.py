@@ -7,10 +7,11 @@ import threading
 import cv2
 import numpy as np
 import yaml
-import NDIlib as ndi
 from ultralytics import YOLO
 from human_mouse import HumanMouseMover
 from virtual_esp32 import VirtualESP32
+from weapon_detector import WeaponDetector, WEAPON_UNKNOWN
+from click_listener import ClickListener
 
 
 class TargetLocker:
@@ -202,6 +203,16 @@ class AimAssistPipeline:
         self.total_moves = 0
         self.total_distance = 0.0
 
+        self.virtual_mouse_x = None
+        self.virtual_mouse_y = None
+
+        self.weapon_detector = WeaponDetector(config=self.config)
+        self.click_listener = None
+        self.click_port = 9999
+        self.aim_active = False
+        self.weapon_type = WEAPON_UNKNOWN
+        self.weapon_detect_interval = 5
+
     def _load_config(self, config_path):
         if config_path and os.path.exists(config_path):
             with open(config_path, "r") as f:
@@ -220,17 +231,51 @@ class AimAssistPipeline:
         self.serial_out.start()
         return actual_port
 
+    def start_click_listener(self, port=None):
+        click_cfg = self.config.get("click_listener", {})
+        actual_port = port or click_cfg.get("port", self.click_port)
+
+        self.click_listener = ClickListener(port=actual_port)
+        self.click_listener.start()
+        return actual_port
+
+    def stop_click_listener(self):
+        if self.click_listener:
+            self.click_listener.stop()
+            self.click_listener = None
+
     def switch_preset(self, name):
         config_path = self.config.get("_config_path")
         if config_path:
             self.mover.load_config(config_path, preset=name)
             self.preset_name = name
 
+    def reset_mouse_position(self):
+        self.virtual_mouse_x = None
+        self.virtual_mouse_y = None
+
+    def _check_aim_active(self):
+        weapon_ok = self.weapon_detector.should_follow(self.weapon_type)
+
+        click_ok = True
+        if self.click_listener and self.click_listener.is_connected():
+            click_ok = self.click_listener.is_left_pressed()
+
+        if not weapon_ok:
+            return False
+
+        return click_ok
+
     def process_frame(self, frame, frame_w, frame_h):
         self.frame_count += 1
 
         if self.skip_frames > 0 and self.frame_count % (self.skip_frames + 1) != 0:
             return frame, None, 0, 0
+
+        if self.frame_count % self.weapon_detect_interval == 0:
+            self.weapon_type = self.weapon_detector.detect(frame)
+
+        self.aim_active = self._check_aim_active()
 
         results = self.model(frame, conf=self.confidence, iou=self.iou_threshold,
                              classes=self.target_classes, verbose=False)
@@ -241,15 +286,17 @@ class AimAssistPipeline:
         target = self.locker.update(person_boxes, frame_w, frame_h)
 
         mouse_dx, mouse_dy = 0, 0
-        if target is not None:
+        if target is not None and self.aim_active:
             x1, y1, x2, y2 = target.xyxy[0].cpu().numpy().astype(int)
             target_cx = (x1 + x2) // 2
             target_cy = (y1 + y2) // 2
 
-            center_x, center_y = frame_w // 2, frame_h // 2
+            if self.virtual_mouse_x is None:
+                self.virtual_mouse_x = frame_w // 2
+                self.virtual_mouse_y = frame_h // 2
 
             steps = self.mover.generate_move_steps(
-                center_x, center_y, target_cx, target_cy,
+                self.virtual_mouse_x, self.virtual_mouse_y, target_cx, target_cy,
                 step_interval_ms=8
             )
 
@@ -258,13 +305,69 @@ class AimAssistPipeline:
                     if self.serial_out:
                         self.serial_out.send_move(step["dx"], step["dy"])
 
-                last_step = steps[-1]
                 mouse_dx = sum(s["dx"] for s in steps)
                 mouse_dy = sum(s["dy"] for s in steps)
+                self.virtual_mouse_x += mouse_dx
+                self.virtual_mouse_y += mouse_dy
                 self.total_moves += len(steps)
                 self.total_distance += math.hypot(mouse_dx, mouse_dy)
 
         annotated = results[0].plot()
+        annotated = self._draw_hud(annotated, target, mouse_dx, mouse_dy,
+                                    person_count, frame_w, frame_h)
+
+        elapsed = time.time() - self.fps_time
+        if elapsed >= 1.0:
+            self.display_fps = self.frame_count / elapsed
+            self.frame_count = 0
+            self.fps_time = time.time()
+
+        return annotated, target, mouse_dx, mouse_dy
+
+    def process_frame_synthetic(self, frame, frame_w, frame_h, boxes):
+        self.frame_count += 1
+
+        if self.skip_frames > 0 and self.frame_count % (self.skip_frames + 1) != 0:
+            return frame, None, 0, 0
+
+        self.aim_active = self._check_aim_active()
+
+        person_count = len(boxes) if boxes else 0
+        target = self.locker.update(boxes, frame_w, frame_h)
+
+        mouse_dx, mouse_dy = 0, 0
+        if target is not None and self.aim_active:
+            x1, y1, x2, y2 = target.xyxy[0].cpu().numpy().astype(int)
+            target_cx = (x1 + x2) // 2
+            target_cy = (y1 + y2) // 2
+
+            if self.virtual_mouse_x is None:
+                self.virtual_mouse_x = frame_w // 2
+                self.virtual_mouse_y = frame_h // 2
+
+            steps = self.mover.generate_move_steps(
+                self.virtual_mouse_x, self.virtual_mouse_y, target_cx, target_cy,
+                step_interval_ms=8
+            )
+
+            if steps:
+                for step in steps:
+                    if self.serial_out:
+                        self.serial_out.send_move(step["dx"], step["dy"])
+
+                mouse_dx = sum(s["dx"] for s in steps)
+                mouse_dy = sum(s["dy"] for s in steps)
+                self.virtual_mouse_x += mouse_dx
+                self.virtual_mouse_y += mouse_dy
+                self.total_moves += len(steps)
+                self.total_distance += math.hypot(mouse_dx, mouse_dy)
+
+        annotated = frame.copy()
+        if boxes:
+            for box in boxes:
+                bx1, by1, bx2, by2 = box.xyxy[0].cpu().numpy().astype(int)
+                cv2.rectangle(annotated, (bx1, by1), (bx2, by2), (0, 255, 0), 2)
+
         annotated = self._draw_hud(annotated, target, mouse_dx, mouse_dy,
                                     person_count, frame_w, frame_h)
 
@@ -290,21 +393,36 @@ class AimAssistPipeline:
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cv2.drawMarker(frame, (tcx, tcy), (0, 0, 255), cv2.MARKER_CROSS, 20, 2)
 
-            cv2.arrowedLine(frame, (center_x, center_y),
-                            (center_x + mouse_dx, center_y + mouse_dy),
-                            (0, 255, 255), 2, tipLength=0.3)
+            if self.virtual_mouse_x is not None:
+                vmx, vmy = int(self.virtual_mouse_x), int(self.virtual_mouse_y)
+                cv2.arrowedLine(frame, (vmx, vmy),
+                                (vmx + mouse_dx, vmy + mouse_dy),
+                                (0, 255, 255), 2, tipLength=0.3)
+                cv2.drawMarker(frame, (vmx, vmy), (255, 0, 255), cv2.MARKER_DIAMOND, 10, 2)
+            else:
+                cv2.arrowedLine(frame, (center_x, center_y),
+                                (center_x + mouse_dx, center_y + mouse_dy),
+                                (0, 255, 255), 2, tipLength=0.3)
 
         info = [
             f"FPS: {self.display_fps:.1f}",
             f"Persons: {person_count}",
             f"Preset: {self.preset_name}",
             f"Locked: {'YES' if target is not None else 'NO'}",
+            f"Weapon: {self.weapon_type}",
+            f"Aim: {'ACTIVE' if self.aim_active else 'PAUSED'}",
+            f"Mouse: ({self.virtual_mouse_x:.0f}, {self.virtual_mouse_y:.0f})" if self.virtual_mouse_x is not None else "Mouse: center",
             f"Moves: {self.total_moves}",
             f"Dist: {self.total_distance:.0f}px",
         ]
         for i, line in enumerate(info):
+            color = (0, 255, 0)
+            if "PAUSED" in line:
+                color = (0, 200, 200)
+            elif "ACTIVE" in line:
+                color = (0, 255, 0)
             cv2.putText(frame, line, (10, 25 + i * 24),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
         if self.serial_out:
             cv2.putText(frame, "SERIAL: CONNECTED", (frame_w - 220, 25),
@@ -317,6 +435,8 @@ class AimAssistPipeline:
 
 
 def run_with_ndi(pipeline):
+    import NDIlib as ndi
+
     if not ndi.initialize():
         print("NDI 初始化失败")
         return
@@ -349,6 +469,7 @@ def run_with_ndi(pipeline):
     ndi_recv = ndi.recv_create_v3(recv_desc)
 
     print(f"已连接: {chosen.ndi_name}")
+    last_frame = None
 
     try:
         while True:
@@ -365,6 +486,8 @@ def run_with_ndi(pipeline):
                     display = frame_bgr.copy()
                     cv2.putText(display, "PAUSED", (10, 25),
                                 cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 255, 255), 2)
+
+                last_frame = frame_bgr.copy()
 
                 cv2.imshow("Aim Assist Pipeline", display)
                 ndi.recv_free_video_v2(ndi_recv, v)
@@ -395,7 +518,29 @@ def run_with_ndi(pipeline):
                 print("切换预设: flick_shot")
             elif key == ord("r"):
                 pipeline.locker.reset()
-                print("重置锁定")
+                pipeline.reset_mouse_position()
+            elif key == ord("w"):
+                from weapon_detector import WeaponROISelector
+                selector = WeaponROISelector(pipeline.weapon_detector)
+                cv2.destroyAllWindows()
+                selector.select_roi(frame)
+                print(f"武器 ROI 已设置: {pipeline.weapon_detector.roi}")
+            elif key == ord("t"):
+                tmpl = pipeline.weapon_detector.capture_template(frame, "gun")
+                if tmpl is not None:
+                    print(f"枪械模板已添加 (共 {len(pipeline.weapon_detector.gun_templates)} 个)")
+                else:
+                    print("请先用 'w' 设置 ROI 区域")
+            elif key == ord("g"):
+                tmpl = pipeline.weapon_detector.capture_template(frame, "grenade")
+                if tmpl is not None:
+                    print(f"投掷物模板已添加 (共 {len(pipeline.weapon_detector.grenade_templates)} 个)")
+                else:
+                    print("请先用 'w' 设置 ROI 区域")
+            elif key == ord("a"):
+                pipeline.aim_active = not pipeline.aim_active
+                status = "手动开启" if pipeline.aim_active else "手动关闭"
+                print(f"瞄准: {status}")
 
     except KeyboardInterrupt:
         pass
@@ -445,7 +590,11 @@ def run_with_local(pipeline, mode=2):
             frame_h, frame_w = frame.shape[:2]
 
             if not pipeline.paused:
-                display, target, dx, dy = pipeline.process_frame(frame, frame_w, frame_h)
+                if mode == 2:
+                    boxes = synth.get_boxes()
+                    display, target, dx, dy = pipeline.process_frame_synthetic(frame, frame_w, frame_h, boxes)
+                else:
+                    display, target, dx, dy = pipeline.process_frame(frame, frame_w, frame_h)
             else:
                 display = frame.copy()
                 cv2.putText(display, "PAUSED", (10, 25),
@@ -468,6 +617,7 @@ def run_with_local(pipeline, mode=2):
                 pipeline.switch_preset("flick_shot")
             elif key == ord("r"):
                 pipeline.locker.reset()
+                pipeline.reset_mouse_position()
 
     except KeyboardInterrupt:
         pass
@@ -513,11 +663,17 @@ def main():
     else:
         pipeline.start_serial()
 
+    pipeline.start_click_listener()
+
     print()
     print("按键:")
     print("  1/2/3/4 - 切换预设 (default/first_lock/tracking/flick_shot)")
     print("  p - 暂停/继续")
     print("  r - 重置锁定目标")
+    print("  w - 选择武器图标 ROI 区域")
+    print("  t - 截取当前 ROI 为枪械模板")
+    print("  g - 截取当前 ROI 为投掷物模板")
+    print("  a - 手动切换瞄准开关")
     print("  q - 退出")
     print()
 
@@ -530,6 +686,7 @@ def main():
         if pipeline.serial_out:
             pipeline.serial_out.stop()
             print(f"[串口] 已发送 {pipeline.serial_out.commands_sent} 条命令")
+        pipeline.stop_click_listener()
         if esp32:
             esp32.stop()
             print("[虚拟串口] 已关闭")

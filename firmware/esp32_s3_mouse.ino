@@ -24,7 +24,9 @@ void setup() {
     pinMode(LED_BUILTIN, OUTPUT);
     digitalWrite(LED_BUILTIN, LOW);
 
-    Serial.println("ESP32-S3 HID Mouse Ready");
+    Serial.println("ESP32-S3 HID Mouse Ready (Dual USB)");
+    Serial.println("USB-OTG: HID Mouse -> Game PC");
+    Serial.println("UART0/CH340: Serial Command -> Analysis PC");
     Serial.println("Commands: M<dx>,<dy> | C<buttons> | R | S | H");
 }
 
@@ -58,6 +60,9 @@ void processCommand(const char* cmd) {
             break;
         case 'S':
             printStatus();
+            break;
+        case 'E':
+            handleEvent(cmd);
             break;
         case 'H':
             printHelp();
@@ -121,7 +126,18 @@ void printStatus() {
     Serial.println(mouseActive ? "YES" : "NO");
     Serial.print("Serial Baud: ");
     Serial.println(SERIAL_BAUD);
+    Serial.println("Mode: Dual USB (OTG=HID, UART0/CH340=Serial)");
     Serial.println("Ready");
+}
+
+void handleEvent(const char* cmd) {
+    if (strlen(cmd) < 2) {
+        Serial.println("ERR:EVENT:NO_DATA");
+        return;
+    }
+
+    Serial.print("EVT:");
+    Serial.println(cmd + 1);
 }
 
 void printHelp() {
@@ -129,6 +145,7 @@ void printHelp() {
     Serial.println("M<dx>,<dy>  - Move mouse (dx,dy: -127~127)");
     Serial.println("C<buttons>  - Click (1=LEFT, 2=RIGHT, 4=MIDDLE)");
     Serial.println("R           - Release all buttons");
+    Serial.println("E<data>     - Echo event (for future bidirectional use)");
     Serial.println("S           - Print status");
     Serial.println("H           - Print this help");
 }

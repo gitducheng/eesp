@@ -70,3 +70,16 @@ logging:
   enabled: true
   save_trajectory: false
   trajectory_dir: ./logs/trajectories
+
+weapon_detection:
+  roi:
+    x1: 0
+    y1: 0
+    x2: 0
+    y2: 0
+  templates_dir: ./templates
+  match_threshold: 0.65
+  stable_threshold: 3
+
+click_listener:
+  port: 9999
